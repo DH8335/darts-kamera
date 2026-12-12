@@ -72,6 +72,7 @@ input[type=checkbox]{width:22px;height:22px}
   <div id="mults"><button data-m="1" class="on">Single</button><button data-m="2">Double</button><button data-m="3">Triple</button></div>
   <div id="nums"></div>
   <div class="row"><button data-f="SB">Single Bull</button><button data-f="DB">Bullseye</button><button data-f="MISS">Daneben</button></div>
+  <div class="row"><button data-f="NONE">Kein Pfeil (Fehlalarm)</button></div>
   <button id="pickX">Abbrechen</button>
 </div></div>
 
@@ -316,6 +317,22 @@ function calibrate(img) {
   return { H, Hinv: invert3(H), score: score(H, cls, w, h), scoreInit: best[0] };
 }
 
+// Nachführen: prüft die aktuelle Kalibrierung und passt sie bei kleinen Verschiebungen an (schneller als neu kalibrieren)
+function refineCal(img, H0) {
+  const { width: w, height: h } = img;
+  const cls = classify(img);
+  const before = score(H0, cls, w, h);
+  const sx = Math.abs(H0[0]) + Math.abs(H0[1]);
+  const sc = [sx, sx, 1, sx, sx, 1, 1e-4, 1e-4].map((v) => v * 0.02);
+  const base = H0.slice(0, 8);
+  const f = (d) => -score(base.map((v, i) => v + d[i] * sc[i]).concat(1), cls, w, h);
+  const x = compassSearch(f, new Array(8).fill(0), 3, 0.05, 1500);
+  let H = base.map((v, i) => v + x[i] * sc[i]).concat(1);
+  H = snapRotation(H);
+  return { H, Hinv: invert3(H), before, score: score(H, cls, w, h) };
+}
+function calScore(img, H) { return score(H, classify(img), img.width, img.height); }
+
 // ---- Wurferkennung ----
 function boardRoi(Hinv, w, h, rmax = 178) {
   const idx = [];
@@ -341,6 +358,7 @@ function countDiff(a, b, roi, thr) {
 // (Kamera unterhalb des Boards: Flight erscheint oberhalb der Einstichstelle).
 function findDart(before, after, roi, Hinv, w, h, opt = {}) {
   const thr = opt.thr ?? 40, minArea = opt.minArea ?? 60;
+  const known = opt.known || null, darts = opt.darts || [];
   const mask = new Uint8Array(w * h);
   for (let k = 0; k < roi.length; k++) {
     const p = roi[k], i = p * 4;
@@ -356,6 +374,17 @@ function findDart(before, after, roi, Hinv, w, h, opt = {}) {
     if (x < 1 || y < 1 || x >= w - 1 || y >= h - 1) continue;
     const nb = mask[p - 1] + mask[p + 1] + mask[p - w] + mask[p + w] + mask[p - w - 1] + mask[p - w + 1] + mask[p + w - 1] + mask[p + w + 1];
     if (nb >= 3) clean[p] = 1;
+  }
+  // Entfernen bekannter Pfeile erkennen: Änderung liegt (fast) nur dort, wo schon Pfeile erkannt wurden
+  if (known) {
+    let nAll = 0, nKnown = 0;
+    for (let k = 0; k < roi.length; k++) { const p = roi[k]; if (clean[p]) { nAll++; if (known[p]) nKnown++; } }
+    if (nAll >= minArea * 0.5 && nKnown >= 0.6 * nAll) {
+      const hit = [];
+      darts.forEach((d, i) => { let c = 0; for (const p of d) if (clean[p]) c++; if (c >= 0.25 * d.length) hit.push(i); });
+      return { removal: true, hit, nAll, nKnown };
+    }
+    for (let k = 0; k < roi.length; k++) { const p = roi[k]; if (known[p]) clean[p] = 0; }
   }
   // größte Komponente (8er-Nachbarschaft, Lücken bis 2 px überbrücken)
   const lab = new Int32Array(w * h);
@@ -379,6 +408,7 @@ function findDart(before, after, roi, Hinv, w, h, opt = {}) {
     if (!best || px.length > best.length) best = px;
   }
   if (!best || best.length < minArea) return null;
+  if (opt.maxArea && best.length > opt.maxArea) return { reject: 'zu groß', area: best.length };
   let maxY = -1;
   for (const p of best) { const y = (p / w) | 0; if (y > maxY) maxY = y; }
   // Spitze: Mittelwert der untersten 3 Zeilen des Blobs
@@ -388,12 +418,16 @@ function findDart(before, after, roi, Hinv, w, h, opt = {}) {
     if (y >= maxY - 2) { sx += x; sy += y; n++; }
     if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y;
   }
+  if (opt.maxWidth && x1 - x0 > opt.maxWidth) return { reject: 'zu breit', area: best.length };
   const tx = sx / n, ty = sy / n;
   const [bx, by] = project(Hinv, tx, ty);
-  return { tip: [tx, ty], mm: [bx, by], field: fieldAt(bx, by), area: best.length, bbox: [x0, y0, x1, maxY], pixels: best };
+  // Gesamtbereich des Pfeils (auch Teilstücke, die nicht zur größten Komponente gehören): zum späteren Wiedererkennen beim Entfernen
+  const region = [];
+  for (let k = 0; k < roi.length; k++) { const p = roi[k]; if (!clean[p]) continue; const x = p % w, y = (p / w) | 0; if (x >= x0 - 14 && x <= x1 + 14 && y >= y0 - 14 && y <= maxY + 14) region.push(p); }
+  return { tip: [tx, ty], mm: [bx, by], field: fieldAt(bx, by), area: best.length, bbox: [x0, y0, x1, maxY], pixels: best, region };
 }
 
-if (typeof module !== 'undefined') module.exports = { SECTORS, RAD, fieldAt, calibrate, boardRoi, countDiff, findDart, project, invert3 };
+if (typeof module !== 'undefined') module.exports = { SECTORS, RAD, fieldAt, calibrate, refineCal, calScore, boardRoi, countDiff, findDart, project, invert3 };
 // ===== VISION-ENDE =====
 
 </script>
@@ -407,6 +441,8 @@ let W = 0, H = 0, cal = null, roi = null;
 let ref = null, prev = null, state = 'idle', calmFrames = 0, lastChange = 0;
 let pending = null, turn = [], lastDet = null, lastMask = null;
 let speaking = false;
+let lastCheck = 0, calBase = 0;
+let onBoard = [], known = null, cand = null, rejects = 0, boardPx = 400;
 const store = (() => { try { const s = JSON.parse(localStorage.getItem('dk2') || 'null'); return s && s.cases ? s : { cases: [] }; } catch { return { cases: [] }; } })();
 const save = () => { try { localStorage.setItem('dk2', JSON.stringify(store)); } catch (e) { log('Speicher voll – bitte Daten exportieren.'); } };
 
@@ -508,6 +544,8 @@ function doCalibrate() {
       if (c.score < 0.85) { chip(`Board unsicher (${Math.round(c.score * 100)} %)`, 'bad'); say('Board nicht sicher erkannt. Bitte Position prüfen.'); cal = c; }
       else { chip(`Board erkannt (${Math.round(c.score * 100)} %)`, 'ok'); say('Board erkannt. Du kannst werfen.'); cal = c; }
       roi = boardRoi(cal.Hinv, W, H, 185);
+      { const a = project(cal.H, 170, 0), b = project(cal.H, -170, 0); boardPx = Math.hypot(a[0] - b[0], a[1] - b[1]); }
+      onBoard = []; known = null; cand = null; rejects = 0; calBase = c.score; lastCheck = performance.now();
       ref = img.data.slice(); prev = img.data.slice(); state = 'idle';
       $('lastQ').textContent = 'Wirf den ersten Pfeil.';
       log(`Kalibrierung ${Math.round(c.score * 100)} %`);
@@ -523,8 +561,10 @@ function tick() {
     const img = grab(), cur = img.data;
     const moving = countDiff(cur, prev, roi, 30) / roi.length;
     prev = cur;
-    if (moving > MOVE_FRAC) { state = 'move'; calmFrames = 0; lastChange = performance.now(); }
+    if (moving > MOVE_FRAC) { state = 'move'; calmFrames = 0; lastChange = performance.now(); cand = null; }
     else if (state === 'move' && ++calmFrames >= 3) { state = 'idle'; evaluate(cur); }
+    else if (state === 'idle' && cand && performance.now() - cand.at > 600) evaluate(cur);
+    else if (state === 'idle' && !cand && !pending && performance.now() - lastCheck > 5000 && performance.now() - lastChange > 1500) { lastCheck = performance.now(); checkDrift(img); }
     else if (state === 'idle' && performance.now() - lastChange > 8000) {
       // langsame Lichtänderung nachführen, wenn sich nichts tut
       if (countDiff(cur, ref, roi, 40) / roi.length < NOISE_FRAC) ref = cur.slice();
@@ -534,20 +574,79 @@ function tick() {
   setTimeout(tick, 120);
 }
 
-function evaluate(cur) {
+// Kamera leicht verschoben oder angestoßen? Kalibrierung prüfen und nachführen
+function checkDrift(img) {
+  const now = calScore(img, cal.H);
+  if (now >= Math.min(0.9, calBase - 0.04)) return;
+  const r = refineCal(img, cal.H);
+  if (r.score >= 0.85 && r.score >= now + 0.02) {
+    const p0 = project(cal.H, 0, 0), p1 = project(r.H, 0, 0), moved = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
+    cal = { ...cal, H: r.H, Hinv: r.Hinv, score: r.score }; calBase = r.score;
+    roi = boardRoi(cal.Hinv, W, H, 185);
+    onBoard = []; known = null; cand = null; ref = img.data.slice(); prev = img.data.slice();
+    chip(`Board nachgeführt (${Math.round(r.score * 100)} %)`, 'ok');
+    log(`Kamera verschoben (${moved.toFixed(0)} px) – Kalibrierung nachgeführt: ${Math.round(now * 100)} → ${Math.round(r.score * 100)} %`);
+    draw();
+  } else {
+    log(`Kalibrierung passt nicht mehr (${Math.round(now * 100)} %) – kalibriere neu`);
+    say('Kamera verschoben. Ich kalibriere neu.');
+    doCalibrate();
+  }
+}
+
+function rebuildKnown() {
+  if (!onBoard.length) { known = null; return; }
+  known = new Uint8Array(W * H);
+  for (const d of onBoard) for (const p of d) {
+    const x = p % W, y = (p / W) | 0;
+    for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) { const xx = x + dx, yy = y + dy; if (xx >= 0 && yy >= 0 && xx < W && yy < H) known[yy * W + xx] = 1; }
+  }
+}
+// gleicht globale Helligkeitsänderung (Auto-Belichtung) zwischen Referenz und aktuellem Bild aus
+function gainMatch(cur) {
+  const a = [0, 0, 0], b = [0, 0, 0];
+  for (let k = 0; k < roi.length; k += 13) { const i = roi[k] * 4; for (let c = 0; c < 3; c++) { a[c] += ref[i + c]; b[c] += cur[i + c]; } }
+  const g = a.map((x, c) => Math.min(1.33, Math.max(0.75, x / Math.max(1, b[c]))));
+  if (g.every((x) => Math.abs(x - 1) < 0.02)) return cur;
+  const out = cur.slice();
+  for (let k = 0; k < roi.length; k++) { const i = roi[k] * 4; for (let c = 0; c < 3; c++) out[i + c] = Math.min(255, cur[i + c] * g[c]); }
+  return out;
+}
+
+function evaluate(cur0) {
+  const cur = gainMatch(cur0);
   const changed = countDiff(cur, ref, roi, 40) / roi.length;
-  if (changed < NOISE_FRAC) return;
+  if (changed < NOISE_FRAC) { cand = null; rejects = 0; return; }
   if (changed > BIG_FRAC) {
     if (turn.length) { finishTurn('Pfeile gezogen'); }
     else log(`Große Änderung (${Math.round(changed * 100)} %) – neue Referenz`);
-    ref = cur.slice(); return;
+    onBoard = []; known = null; cand = null; ref = cur0.slice(); return;
   }
-  const d = findDart(ref, cur, roi, cal.Hinv, W, H, { thr: 40, minArea: 40 });
-  if (!d) { ref = cur.slice(); return; }
+  const d = findDart(ref, cur, roi, cal.Hinv, W, H, { thr: 40, minArea: 40, known, darts: onBoard, maxArea: Math.round(0.03 * roi.length), maxWidth: Math.round(0.28 * boardPx) });
+  if (!d) { cand = null; ref = cur0.slice(); return; }
+  if (d.removal) {
+    for (const i of d.hit.sort((x, y) => y - x)) onBoard.splice(i, 1);
+    rebuildKnown(); cand = null; ref = cur0.slice();
+    log(`Pfeil entfernt (${d.hit.length}), noch ${onBoard.length} auf dem Board`);
+    if (!onBoard.length && turn.length) finishTurn('Pfeile gezogen (erkannt)');
+    return;
+  }
+  if (d.reject) {
+    cand = null; log(`Verworfen: ${d.reject} (Fläche ${d.area}) – Hand oder Schatten?`);
+    if (++rejects >= 2) { ref = cur0.slice(); rejects = 0; }   // dauerhaft verändert: neue Referenz
+    return;
+  }
+  rejects = 0;
+  // Bestätigung: derselbe Treffer muss nach einer kurzen Pause noch an derselben Stelle sein
+  const now = performance.now();
+  const same = cand && Math.hypot(d.tip[0] - cand.tip[0], d.tip[1] - cand.tip[1]) <= 5 && d.area >= 0.6 * cand.area;
+  if (!same) { cand = { tip: d.tip, area: d.area, at: now }; return; }
+  cand = null;
   lastDet = d; lastMask = d.pixels;
   const crop = cropAround(d.tip[0], d.tip[1], d.bbox);
+  onBoard.push(d.region); rebuildKnown();
   onDetected(d.field.label, { tip: d.tip.map((v) => +v.toFixed(1)), mm: d.mm.map((v) => +v.toFixed(1)), area: d.area, bbox: d.bbox, changed: +changed.toFixed(4), crop });
-  ref = cur.slice();
+  ref = cur0.slice();
   draw();
 }
 
@@ -574,6 +673,12 @@ function onDetected(label, meta) {
 
 function resolve(truth, how) {
   if (!pending) return;
+  if (truth === 'NONE') {   // Fehlalarm: es wurde gar kein Pfeil geworfen
+    store.cases.push({ t: pending.t, pred: pending.pred, truth: 'NONE', ok: false, how: 'fehlalarm', ...pending.meta, calScore: cal ? +cal.score.toFixed(3) : null, W, Hh: H, zoom: zoomNow, dz: +dz.toFixed(2), cam: camLabel() });
+    save(); turn.pop(); onBoard.pop(); rebuildKnown(); pending = null;
+    $('lastF').textContent = '–'; $('lastQ').textContent = 'Fehlalarm gespeichert.';
+    renderTurn(); renderStats(); return;
+  }
   const c = { t: pending.t, pred: pending.pred, truth, ok: truth === pending.pred, how, ...pending.meta, calScore: cal ? +cal.score.toFixed(3) : null, H: cal ? cal.H.map((v) => +v.toPrecision(7)) : null, W, Hh: H, zoom: zoomNow, dz: +dz.toFixed(2), cam: camLabel() };
   store.cases.push(c);
   if (store.cases.length > 300) store.cases.shift();
@@ -607,10 +712,10 @@ function renderTurn() {
   for (let i = 0; i < 3; i++) { const t = turn[i]; d[i].textContent = t ? showName(t.label) : '–'; d[i].className = t ? t.st : ''; }
 }
 function renderStats() {
-  const cs = store.cases, conf = cs.filter((c) => c.how !== 'auto');
+  const cs = store.cases, conf = cs.filter((c) => c.how !== 'auto' && c.how !== 'fehlalarm');
   const ok = conf.filter((c) => c.ok).length;
   const miss = cs.filter((c) => c.how === 'fehlt').length;
-  $('stats').innerHTML = `Geprüft: <b>${conf.length}</b> · richtig: <b>${ok}</b> (${conf.length ? Math.round((ok / conf.length) * 100) : 0} %) · nicht erkannt: <b>${miss}</b> · gespeichert: ${cs.length}`;
+  $('stats').innerHTML = `Geprüft: <b>${conf.length}</b> · richtig: <b>${ok}</b> (${conf.length ? Math.round((ok / conf.length) * 100) : 0} %) · nicht erkannt: <b>${miss}</b> · Fehlalarme: <b>${cs.filter((c) => c.how === 'fehlalarm').length}</b> · gespeichert: ${cs.length}`;
 }
 
 // ---------- Overlay ----------
@@ -652,7 +757,7 @@ $('pickX').onclick = () => closePick(null);
 $('yes').onclick = () => pending && resolve(pending.pred, 'taste');
 $('no').onclick = () => pending && openPick((f) => resolve(f, 'taste'));
 $('bCal').onclick = doCalibrate;
-$('bPull').onclick = () => { finishTurn('Pfeile gezogen (Taste)'); if (cal) ref = grab().data.slice(); };
+$('bPull').onclick = () => { onBoard = []; known = null; cand = null; finishTurn('Pfeile gezogen (Taste)'); if (cal) ref = grab().data.slice(); };
 $('bMiss').onclick = () => openPick((f) => manualMissing(f));
 for (const id of ['tGrid', 'tMask']) $(id).onchange = draw;
 const json = () => JSON.stringify({ app: 'darts-k2', exported: new Date().toISOString(), ua: navigator.userAgent, cases: store.cases });
@@ -665,6 +770,7 @@ $('bClr').onclick = () => { if (!clrArmed) { clrArmed = true; $('bClr').textCont
 const NUM = { eins: 1, ein: 1, eine: 1, zwei: 2, drei: 3, vier: 4, 'fünf': 5, sechs: 6, sieben: 7, acht: 8, neun: 9, zehn: 10, elf: 11, 'zwölf': 12, dreizehn: 13, vierzehn: 14, 'fünfzehn': 15, sechzehn: 16, siebzehn: 17, achtzehn: 18, neunzehn: 19, zwanzig: 20 };
 function parseField(t) {
   t = t.toLowerCase();
+  if (/fehlalarm|kein pfeil|da war nichts|phantom/.test(t)) return 'NONE';
   if (/bull ?s ?eye|bullseye|doppel ?bull|double ?bull|doppelbull/.test(t)) return 'DB';
   if (/bull|bulle/.test(t)) return 'SB';
   if (/daneben|vorbei|miss\b|kein treffer/.test(t)) return 'MISS';
