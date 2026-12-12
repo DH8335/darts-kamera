@@ -17,10 +17,13 @@ button:active{filter:brightness(1.3)}
 <style>
 #cam{position:relative;flex:0 0 52%;background:#000;overflow:hidden}
 #cam video,#cam canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+#zb{position:absolute;left:0;right:0;bottom:8px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap;padding:0 8px}
+#zb button{min-height:44px;min-width:54px;padding:0 12px;background:#000b;border:1px solid #fff5;font-size:16px}
+#zb button.on{background:var(--acc);color:#111;border-color:var(--acc)}
 #chip{position:absolute;left:8px;top:8px;background:#000a;padding:4px 10px;border-radius:99px;font-size:14px}
 #chip.ok{background:#1fa35acc}#chip.warn{background:#c98a00cc}#chip.bad{background:#e0322bcc}
 </style>
-<section id="cam"><video id="vid" playsinline muted></video><canvas id="ov"></canvas><div id="chip">Bereit</div></section>
+<section id="cam"><video id="vid" playsinline muted></video><canvas id="ov"></canvas><div id="chip">Bereit</div><div id="zb"></div></section>
 
 <style>
 #panel{flex:1;overflow-y:auto;padding:10px 12px 16px;display:flex;flex-direction:column;gap:10px}
@@ -390,7 +393,7 @@ function findDart(before, after, roi, Hinv, w, h, opt = {}) {
   return { tip: [tx, ty], mm: [bx, by], field: fieldAt(bx, by), area: best.length, bbox: [x0, y0, x1, maxY], pixels: best };
 }
 
-if (typeof module !== 'undefined' && module.exports) module.exports = { SECTORS, RAD, fieldAt, calibrate, boardRoi, countDiff, findDart, project, invert3 };
+if (typeof module !== 'undefined') module.exports = { SECTORS, RAD, fieldAt, calibrate, boardRoi, countDiff, findDart, project, invert3 };
 // ===== VISION-ENDE =====
 
 </script>
@@ -427,14 +430,74 @@ function say(t) {
 }
 
 // ---------- Kamera ----------
-async function startCam() {
-  const s = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
-  vid.srcObject = s; await vid.play();
+let stream = null, track = null, hwZoom = null, zoomNow = 1, dz = 1, camList = [], camIdx = -1;
+const ZOOMS = [1, 2, 4];
+const applyDigital = () => { const t = dz > 1 ? `scale(${dz})` : ''; vid.style.transform = t; ov.style.transform = t; };
+async function openCam(video) {
+  if (stream) stream.getTracks().forEach((t) => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({ audio: false, video });
+  vid.srcObject = stream; await vid.play();
+  track = stream.getVideoTracks()[0];
+  let caps = {}; try { caps = track.getCapabilities ? track.getCapabilities() : {}; } catch {}
+  hwZoom = caps.zoom && caps.zoom.max > caps.zoom.min ? { min: caps.zoom.min, max: caps.zoom.max } : null;
+  try { if ((caps.focusMode || []).includes('continuous')) await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch {}
+  zoomNow = 1; dz = 1; applyDigital();
   const sc = MAXD / Math.max(vid.videoWidth, vid.videoHeight);
   W = Math.round(vid.videoWidth * sc); H = Math.round(vid.videoHeight * sc);
   proc.width = W; proc.height = H; ov.width = W; ov.height = H;
 }
-function grab() { pctx.drawImage(vid, 0, 0, W, H); return pctx.getImageData(0, 0, W, H); }
+const camLabel = () => (camList[camIdx] && camList[camIdx].label) || (track && track.label) || '';
+async function startCam() {
+  await openCam({ facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } });
+  try {
+    const all = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput');
+    const back = all.filter((d) => /back|rück|environment/i.test(d.label));
+    camList = back.length ? back : all;
+    const cur = track.getSettings().deviceId;
+    camIdx = Math.max(0, camList.findIndex((d) => d.deviceId === cur));
+  } catch { camList = []; }
+  buildZoomBar();
+  log(`Kameras: ${camList.length || 1} · ${camLabel() || 'Standard'} · Hardware-Zoom: ${hwZoom ? hwZoom.min + '–' + hwZoom.max + '×' : 'nicht verfügbar (digital)'}`);
+}
+function buildZoomBar() {
+  const zb = $('zb'); zb.innerHTML = '';
+  for (const z of ZOOMS) { const b = document.createElement('button'); b.textContent = z + '×'; b.dataset.z = z; b.className = z === zoomNow ? 'on' : ''; b.onclick = () => setZoom(z); zb.appendChild(b); }
+  if (camList.length > 1) { const b = document.createElement('button'); b.id = 'bCamSel'; b.textContent = `Kamera ${camIdx + 1}/${camList.length}`; b.onclick = nextCam; zb.appendChild(b); }
+}
+function afterViewChange(msg) {
+  cal = null; roi = null; state = 'idle'; calmFrames = 0;
+  octx.clearRect(0, 0, ov.width, ov.height);
+  chip(msg + ' – kalibriere …', 'warn');
+  clearTimeout(afterViewChange.t); afterViewChange.t = setTimeout(doCalibrate, 1500);
+}
+async function setZoom(z) {
+  let real = 1;
+  if (hwZoom) {
+    const want = Math.min(Math.max(z, hwZoom.min), hwZoom.max);
+    try { await track.applyConstraints({ advanced: [{ zoom: want }] }); } catch (e) { log('Hardware-Zoom fehlgeschlagen: ' + e.message); }
+    const got = track.getSettings && track.getSettings().zoom;
+    real = got || want;
+  }
+  zoomNow = z; dz = Math.max(1, z / real); applyDigital();
+  for (const b of $('zb').querySelectorAll('button[data-z]')) b.className = +b.dataset.z === z ? 'on' : '';
+  const how = !hwZoom ? 'digital' : dz > 1.01 ? `Hardware ${real.toFixed(1)}× + digital ${dz.toFixed(1)}×` : 'Hardware';
+  log(`Zoom ${z}× (${how})`);
+  afterViewChange(`Zoom ${z}×`);
+}
+async function nextCam() {
+  if (camList.length < 2) return;
+  camIdx = (camIdx + 1) % camList.length;
+  try { await openCam({ deviceId: { exact: camList[camIdx].deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }); }
+  catch (e) { log('Kamera-Wechsel fehlgeschlagen: ' + e.message); return; }
+  buildZoomBar();
+  log(`Kamera ${camIdx + 1}/${camList.length}: ${camLabel()} · Hardware-Zoom: ${hwZoom ? hwZoom.min + '–' + hwZoom.max + '×' : 'nicht verfügbar'}`);
+  afterViewChange(`Kamera ${camIdx + 1}`);
+}
+function grab() {
+  if (dz > 1) { const vw = vid.videoWidth, vh = vid.videoHeight, sw = vw / dz, sh = vh / dz; pctx.drawImage(vid, (vw - sw) / 2, (vh - sh) / 2, sw, sh, 0, 0, W, H); }
+  else pctx.drawImage(vid, 0, 0, W, H);
+  return pctx.getImageData(0, 0, W, H);
+}
 
 function doCalibrate() {
   chip('Kalibriere …', 'warn');
@@ -511,7 +574,7 @@ function onDetected(label, meta) {
 
 function resolve(truth, how) {
   if (!pending) return;
-  const c = { t: pending.t, pred: pending.pred, truth, ok: truth === pending.pred, how, ...pending.meta, calScore: +cal.score.toFixed(3), H: cal.H.map((v) => +v.toPrecision(7)), W, Hh: H };
+  const c = { t: pending.t, pred: pending.pred, truth, ok: truth === pending.pred, how, ...pending.meta, calScore: cal ? +cal.score.toFixed(3) : null, H: cal ? cal.H.map((v) => +v.toPrecision(7)) : null, W, Hh: H, zoom: zoomNow, dz: +dz.toFixed(2), cam: camLabel() };
   store.cases.push(c);
   if (store.cases.length > 300) store.cases.shift();
   save();
