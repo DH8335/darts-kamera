@@ -1,0 +1,659 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Darts Kamera K2</title>
+<style>
+:root{--bg:#0f1210;--card:#1a1f1b;--ink:#f2f2ee;--mut:#9aa39c;--ok:#1fa35a;--bad:#e0322b;--acc:#ffd24a}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif;height:100dvh;display:flex;flex-direction:column;overflow:hidden}
+button{font:inherit;border:0;border-radius:12px;min-height:48px;padding:0 14px;background:#2b322d;color:var(--ink);font-weight:600}
+button:active{filter:brightness(1.3)}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+#cam{position:relative;flex:0 0 52%;background:#000;overflow:hidden}
+#cam video,#cam canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+#chip{position:absolute;left:8px;top:8px;background:#000a;padding:4px 10px;border-radius:99px;font-size:14px}
+#chip.ok{background:#1fa35acc}#chip.warn{background:#c98a00cc}#chip.bad{background:#e0322bcc}
+</style>
+<section id="cam"><video id="vid" playsinline muted></video><canvas id="ov"></canvas><div id="chip">Bereit</div></section>
+
+<style>
+#panel{flex:1;overflow-y:auto;padding:10px 12px 16px;display:flex;flex-direction:column;gap:10px}
+#last{background:var(--card);border-radius:16px;padding:10px 14px;display:flex;align-items:center;gap:12px}
+#lastF{font-size:44px;font-weight:800;line-height:1;min-width:3.2em}
+#lastQ{color:var(--mut);font-size:15px}
+.row{display:flex;gap:8px;flex-wrap:wrap}.row>button{flex:1}
+#yes{background:var(--ok);font-size:20px}#no{background:var(--bad);font-size:20px}
+#turn{display:flex;gap:6px}#turn div{flex:1;background:var(--card);border-radius:10px;text-align:center;padding:6px 0;font-weight:700;font-size:20px}
+#turn div.c{outline:2px solid var(--ok)}#turn div.w{outline:2px solid var(--bad)}
+#stats{color:var(--mut);font-size:15px}
+#stats b{color:var(--ink)}
+label{display:flex;align-items:center;gap:8px;font-size:15px;color:var(--mut)}
+input[type=checkbox]{width:22px;height:22px}
+#log{font-size:13px;color:var(--mut);max-height:7em;overflow:auto}
+#start{position:fixed;inset:0;background:var(--bg);display:flex;flex-direction:column;justify-content:center;padding:24px;gap:16px;z-index:5}
+#start h1{font-size:34px;line-height:1.1;margin:0}
+#start p{color:var(--mut);margin:0}
+#go{background:var(--ok);font-size:22px;min-height:60px}
+</style>
+<section id="panel">
+  <div id="last"><div id="lastF">–</div><div><div id="lastQ">Warte auf Kalibrierung …</div></div></div>
+  <div class="row"><button id="yes">✓ Richtig</button><button id="no">✗ Falsch</button></div>
+  <div id="turn"><div>–</div><div>–</div><div>–</div></div>
+  <div id="stats"></div>
+  <div class="row"><button id="bCal">Kalibrieren</button><button id="bPull">Pfeile gezogen</button><button id="bMiss">Pfeil fehlt</button></div>
+  <div class="row">
+    <label><input type="checkbox" id="tSay" checked>Ansage</label>
+    <label><input type="checkbox" id="tMic" checked>Sprache hören</label>
+    <label><input type="checkbox" id="tGrid" checked>Raster</label>
+    <label><input type="checkbox" id="tMask">Differenz</label>
+  </div>
+  <div class="row"><button id="bExp">Daten speichern (JSON)</button><button id="bCopy">Kopieren</button><button id="bClr">Daten löschen</button></div>
+  <div id="log"></div>
+</section>
+
+<style>
+#pick{position:fixed;inset:0;background:#000d;display:none;flex-direction:column;justify-content:flex-end;z-index:4}
+#pick .box{background:var(--card);border-radius:18px 18px 0 0;padding:12px;display:flex;flex-direction:column;gap:8px}
+#mults{display:flex;gap:6px}#mults button{flex:1}#mults button.on{background:var(--acc);color:#111}
+#nums{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px}
+#nums button{min-height:46px;padding:0}
+</style>
+<div id="pick"><div class="box">
+  <div style="font-weight:700">Welches Feld war es?</div>
+  <div id="mults"><button data-m="1" class="on">Single</button><button data-m="2">Double</button><button data-m="3">Triple</button></div>
+  <div id="nums"></div>
+  <div class="row"><button data-f="SB">Single Bull</button><button data-f="DB">Bullseye</button><button data-f="MISS">Daneben</button></div>
+  <button id="pickX">Abbrechen</button>
+</div></div>
+
+<div id="start">
+  <h1>Darts-Kamera · Test K2</h1>
+  <p>Handy fest unter dem Board aufstellen, so dass das ganze Board im Bild ist. Dann Start drücken: Kamera, Ansage und Spracherkennung werden aktiviert.</p>
+  <p>Nach jedem Wurf sagt die App das Feld an. Sag „richtig“, „falsch“ oder gleich das echte Feld, z. B. „Triple zwanzig“ oder „Doppel sechzehn“.</p>
+  <button id="go">Start</button>
+  <p id="startErr" style="color:var(--bad)"></p>
+</div>
+
+<script>
+// ===== VISION (reines JS, läuft im Browser und in Node-Tests) =====
+const SECTORS = [20, 1, 18, 4, 13, 6, 10, 15, 2, 17, 3, 19, 7, 16, 8, 11, 14, 9, 12, 5];
+const RAD = { dbull: 6.35, bull: 15.9, ti: 99, to: 107, di: 162, do: 170 };
+const RED = 0, GREEN = 1, BLACK = 2, CREAM = 3, OTHER = 4;
+
+function fieldAt(x, y) {
+  const r = Math.hypot(x, y);
+  if (r <= RAD.dbull) return { label: 'DB', score: 50, mult: 2, sector: 25 };
+  if (r <= RAD.bull) return { label: 'SB', score: 25, mult: 1, sector: 25 };
+  if (r > RAD.do) return { label: 'MISS', score: 0, mult: 0, sector: 0 };
+  let th = (Math.atan2(x, y) * 180) / Math.PI;
+  th = (th + 360 + 9) % 360;
+  const s = SECTORS[Math.floor(th / 18)];
+  const m = r > RAD.di ? 2 : r > RAD.ti && r < RAD.to ? 3 : 1;
+  return { label: ['', 'S', 'D', 'T'][m] + s, score: s * m, mult: m, sector: s };
+}
+
+function expectedClass(x, y) {
+  const r = Math.hypot(x, y);
+  if (r < RAD.dbull) return RED;
+  if (r < RAD.bull) return GREEN;
+  const th = ((Math.atan2(x, y) * 180) / Math.PI + 360 + 9) % 360;
+  const black = Math.floor(th / 18) % 2 === 0;
+  const ring = (r > RAD.ti && r < RAD.to) || (r > RAD.di && r < RAD.do);
+  return ring ? (black ? RED : GREEN) : black ? BLACK : CREAM;
+}
+
+// Stichprobenpunkte mit Abstand zu Drähten (wie in der Python-Version)
+const SAMPLE = (() => {
+  const pts = [], exp = [], radii = Object.values(RAD);
+  for (let r = 3; r < 168; r += 2.5) {
+    const n = Math.max(8, Math.floor((2 * Math.PI * r) / 4));
+    for (let i = 0; i < n; i++) {
+      const a = (2 * Math.PI * i) / n, x = r * Math.sin(a), y = r * Math.cos(a);
+      const th = ((Math.atan2(x, y) * 180) / Math.PI + 360 + 9) % 360;
+      const angd = (Math.min(th % 18, 18 - (th % 18)) * Math.PI / 180) * r;
+      const radd = Math.min(...radii.map((q) => Math.abs(r - q)));
+      if (radd > 2.5 && (angd > 2.5 || r < RAD.bull)) { pts.push(x, y); exp.push(expectedClass(x, y)); }
+    }
+  }
+  return { pts: new Float32Array(pts), exp: new Uint8Array(exp) };
+})();
+
+function project(H, x, y) {
+  const w = H[6] * x + H[7] * y + H[8];
+  return [(H[0] * x + H[1] * y + H[2]) / w, (H[3] * x + H[4] * y + H[5]) / w];
+}
+
+function invert3(m) {
+  const [a, b, c, d, e, f, g, h, i] = m;
+  const A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
+  const det = a * A + b * B + c * C;
+  return [A / det, -(b * i - c * h) / det, (b * f - c * e) / det, B / det, (a * i - c * g) / det, -(a * f - c * d) / det, C / det, -(a * h - b * g) / det, (a * e - b * d) / det];
+}
+function mul3(A, B) {
+  const o = new Array(9);
+  for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) o[r * 3 + c] = A[r * 3] * B[c] + A[r * 3 + 1] * B[3 + c] + A[r * 3 + 2] * B[6 + c];
+  return o;
+}
+
+// Farbklassen mit Grauwelt-Weißabgleich. img: {data, width, height} (RGBA)
+function classify(img) {
+  const { data, width: w, height: h } = img, n = w * h;
+  let sr = 0, sg = 0, sb = 0, k = 0;
+  for (let i = 0; i < n * 4; i += 64) { sr += data[i]; sg += data[i + 1]; sb += data[i + 2]; k++; }
+  const m = (sr + sg + sb) / 3, kr = m / sr, kg = m / sg, kb = m / sb;
+  const cls = new Uint8Array(n);
+  for (let p = 0, i = 0; p < n; p++, i += 4) {
+    const r = Math.min(255, data[i] * kr), g = Math.min(255, data[i + 1] * kg), b = Math.min(255, data[i + 2] * kb);
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b), v = mx, s = mx ? ((mx - mn) * 255) / mx : 0;
+    let hh = 0;
+    if (mx !== mn) {
+      if (mx === r) hh = (60 * (g - b)) / (mx - mn);
+      else if (mx === g) hh = 120 + (60 * (b - r)) / (mx - mn);
+      else hh = 240 + (60 * (r - g)) / (mx - mn);
+      if (hh < 0) hh += 360;
+    }
+    hh /= 2;
+    let c = OTHER;
+    if (v < 70) c = BLACK;
+    if ((hh < 8 || hh > 165) && s > 110 && v > 70) c = RED;
+    if (hh > 40 && hh < 95 && s > 70 && v > 45) c = GREEN;
+    if (hh >= 8 && hh <= 30 && s > 40 && s < 170 && v > 110) c = CREAM;
+    cls[p] = c;
+  }
+  return cls;
+}
+
+function score(H, cls, w, h) {
+  const { pts, exp } = SAMPLE;
+  let known = 0, ok = 0;
+  const n = exp.length;
+  for (let j = 0; j < n; j++) {
+    const x = pts[2 * j], y = pts[2 * j + 1];
+    const ww = H[6] * x + H[7] * y + H[8];
+    const u = Math.round((H[0] * x + H[1] * y + H[2]) / ww), v = Math.round((H[3] * x + H[4] * y + H[5]) / ww);
+    if (u < 0 || v < 0 || u >= w || v >= h) continue;
+    const c = cls[v * w + u];
+    if (c === OTHER) continue;
+    known++;
+    if (c === exp[j]) ok++;
+  }
+  if (known < 200) return 0;
+  return (ok / known) * Math.min(1, known / n / 0.5);
+}
+
+function convexHull(P) {
+  P.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cr = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lo = [], up = [];
+  for (const p of P) { while (lo.length >= 2 && cr(lo[lo.length - 2], lo[lo.length - 1], p) <= 0) lo.pop(); lo.push(p); }
+  for (let i = P.length - 1; i >= 0; i--) { const p = P[i]; while (up.length >= 2 && cr(up[up.length - 2], up[up.length - 1], p) <= 0) up.pop(); up.push(p); }
+  return lo.slice(0, -1).concat(up.slice(0, -1));
+}
+
+const median = (a) => { const s = Float64Array.from(a).sort(); return s[s.length >> 1]; };
+
+function initEllipse(cls, w, h) {
+  let P = [];
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const p = y * w + x;
+    if (cls[p] !== GREEN) continue;
+    let nb = 0;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) if (cls[p + dy * w + dx] === GREEN) nb++;
+    if (nb >= 6) P.push([x, y]);
+  }
+  if (P.length < 300) throw new Error('Zu wenig grüne Ring-Pixel – ist das Board im Bild?');
+  for (let it = 0; it < 3; it++) {
+    const cx = median(P.map((p) => p[0])), cy = median(P.map((p) => p[1]));
+    const d = P.map((p) => Math.hypot(p[0] - cx, p[1] - cy));
+    const q75 = Float64Array.from(d).sort()[Math.floor(d.length * 0.75)];
+    P = P.filter((_, i) => d[i] < 1.6 * q75);
+  }
+  const hull = convexHull(P);
+  let A = 0, Cx = 0, Cy = 0, Ixx = 0, Iyy = 0, Ixy = 0;
+  for (let i = 0; i < hull.length; i++) {
+    const [x0, y0] = hull[i], [x1, y1] = hull[(i + 1) % hull.length];
+    const c = x0 * y1 - x1 * y0;
+    A += c; Cx += (x0 + x1) * c; Cy += (y0 + y1) * c;
+    Iyy += (x0 * x0 + x0 * x1 + x1 * x1) * c; Ixx += (y0 * y0 + y0 * y1 + y1 * y1) * c;
+    Ixy += (x0 * y1 + 2 * x0 * y0 + 2 * x1 * y1 + x1 * y0) * c;
+  }
+  A /= 2; Cx /= 6 * A; Cy /= 6 * A;
+  const mxx = Iyy / 12 / A - Cx * Cx, myy = Ixx / 12 / A - Cy * Cy, mxy = Ixy / 24 / A - Cx * Cy;
+  const t = 0.5 * Math.atan2(2 * mxy, mxx - myy);
+  const dd = Math.sqrt(((mxx - myy) / 2) ** 2 + mxy * mxy);
+  const l1 = (mxx + myy) / 2 + dd, l2 = (mxx + myy) / 2 - dd;
+  return { cx: Cx, cy: Cy, a: 2 * Math.sqrt(l1), b: 2 * Math.sqrt(Math.max(l2, 1)), t };
+}
+
+function affineH(e, phi) {
+  const ct = Math.cos(e.t), st = Math.sin(e.t), cp = Math.cos(phi), sp = Math.sin(phi);
+  const sa = e.a / RAD.do, sb = e.b / RAD.do;
+  // M = Re * diag(sa,sb) * Rp * diag(1,-1)
+  const m00 = ct * sa * cp - st * sb * sp, m01 = -(ct * sa * -sp - st * sb * cp);
+  const m10 = st * sa * cp + ct * sb * sp, m11 = -(st * sa * -sp + ct * sb * cp);
+  return [m00, m01, e.cx, m10, m11, e.cy, 0, 0, 1];
+}
+
+function nelderMead(f, x0, steps, iters) {
+  const n = x0.length;
+  let S = [x0.slice()];
+  for (let i = 0; i < n; i++) { const x = x0.slice(); x[i] += steps[i]; S.push(x); }
+  let F = S.map(f);
+  for (let k = 0; k < iters; k++) {
+    const ord = F.map((v, i) => i).sort((a, b) => F[a] - F[b]);
+    S = ord.map((i) => S[i]); F = ord.map((i) => F[i]);
+    const c = new Array(n).fill(0);
+    for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) c[j] += S[i][j] / n;
+    const xr = c.map((v, j) => v + (v - S[n][j])), fr = f(xr);
+    if (fr < F[0]) { const xe = c.map((v, j) => v + 2 * (v - S[n][j])), fe = f(xe); if (fe < fr) { S[n] = xe; F[n] = fe; } else { S[n] = xr; F[n] = fr; } }
+    else if (fr < F[n - 1]) { S[n] = xr; F[n] = fr; }
+    else {
+      const xc = c.map((v, j) => v + 0.5 * (S[n][j] - v)), fc = f(xc);
+      if (fc < F[n]) { S[n] = xc; F[n] = fc; }
+      else for (let i = 1; i <= n; i++) { S[i] = S[i].map((v, j) => S[0][j] + 0.5 * (v - S[0][j])); F[i] = f(S[i]); }
+    }
+  }
+  let b = 0; for (let i = 1; i <= n; i++) if (F[i] < F[b]) b = i;
+  return { x: S[b], f: F[b] };
+}
+
+// Mustersuche: je Parameter +/- Schritt probieren, bei Erfolg weiter, sonst Schritt halbieren.
+// Robust für stückweise konstante Zielfunktionen (Pixel-Lookup).
+function compassSearch(f, x0, step, minStep, maxEval) {
+  let x = x0.slice(), fx = f(x), ev = 1;
+  const n = x.length;
+  while (step >= minStep && ev < maxEval) {
+    let improved = false;
+    for (let i = 0; i < n; i++) for (const sgn of [1, -1]) {
+      const y = x.slice(); y[i] += sgn * step * (i === 2 || i === 5 ? 3 : 1);
+      const fy = f(y); ev++;
+      if (fy < fx) { x = y; fx = fy; improved = true; }
+    }
+    if (!improved) step /= 2;
+  }
+  return x;
+}
+
+function rotDeg(deg) { const t = (deg * Math.PI) / 180, c = Math.cos(t), s = Math.sin(t); return [c, s, 0, -s, c, 0, 0, 0, 1]; }
+
+function snapRotation(H) {
+  let best = null;
+  for (let k = 0; k < 10; k++) {
+    const Hk = mul3(H, rotDeg(k * 36));
+    const p0 = project(Hk, 0, 0), p1 = project(Hk, 0, 100);
+    const ang = Math.abs((Math.atan2(p1[0] - p0[0], -(p1[1] - p0[1])) * 180) / Math.PI);
+    if (!best || ang < best[0]) best = [ang, Hk];
+  }
+  return best[1];
+}
+
+// Kalibrierung: liefert Homographie Board-mm -> Bildpixel (img-Koordinaten)
+function calibrate(img) {
+  const { width: w, height: h } = img;
+  const cls = classify(img);
+  const e = initEllipse(cls, w, h);
+  let best = [-1, 0];
+  for (let d = 0; d < 360; d += 2) { const s = score(affineH(e, (d * Math.PI) / 180), cls, w, h); if (s > best[0]) best = [s, d]; }
+  for (let d = best[1] - 2; d <= best[1] + 2; d += 0.5) { const s = score(affineH(e, (d * Math.PI) / 180), cls, w, h); if (s > best[0]) best = [s, d]; }
+  const H0 = affineH(e, (best[1] * Math.PI) / 180);
+  const sx = Math.abs(H0[0]) + Math.abs(H0[1]);
+  const sc = [sx, sx, 1, sx, sx, 1, 1e-4, 1e-4].map((v) => v * 0.02);
+  const base = H0.slice(0, 8);
+  const f = (d) => -score(base.map((v, i) => v + d[i] * sc[i]).concat(1), cls, w, h);
+  let x = new Array(8).fill(0);
+  x = compassSearch(f, x, 4, 0.05, 3000);
+  let H = base.map((v, i) => v + x[i] * sc[i]).concat(1);
+  H = snapRotation(H);
+  return { H, Hinv: invert3(H), score: score(H, cls, w, h), scoreInit: best[0] };
+}
+
+// ---- Wurferkennung ----
+function boardRoi(Hinv, w, h, rmax = 178) {
+  const idx = [];
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const ww = Hinv[6] * x + Hinv[7] * y + Hinv[8];
+    const bx = (Hinv[0] * x + Hinv[1] * y + Hinv[2]) / ww, by = (Hinv[3] * x + Hinv[4] * y + Hinv[5]) / ww;
+    if (bx * bx + by * by < rmax * rmax) idx.push(y * w + x);
+  }
+  return Int32Array.from(idx);
+}
+
+function countDiff(a, b, roi, thr) {
+  let n = 0;
+  for (let k = 0; k < roi.length; k++) {
+    const i = roi[k] * 4;
+    const d = Math.max(Math.abs(a[i] - b[i]), Math.abs(a[i + 1] - b[i + 1]), Math.abs(a[i + 2] - b[i + 2]));
+    if (d > thr) n++;
+  }
+  return n;
+}
+
+// Sucht den neuen Pfeil zwischen zwei ruhigen Bildern. Spitze = unterstes Ende des Blobs
+// (Kamera unterhalb des Boards: Flight erscheint oberhalb der Einstichstelle).
+function findDart(before, after, roi, Hinv, w, h, opt = {}) {
+  const thr = opt.thr ?? 40, minArea = opt.minArea ?? 60;
+  const mask = new Uint8Array(w * h);
+  for (let k = 0; k < roi.length; k++) {
+    const p = roi[k], i = p * 4;
+    const d = Math.max(Math.abs(after[i] - before[i]), Math.abs(after[i + 1] - before[i + 1]), Math.abs(after[i + 2] - before[i + 2]));
+    if (d > thr) mask[p] = 1;
+  }
+  // Einzelpixel entfernen
+  const clean = new Uint8Array(w * h);
+  for (let k = 0; k < roi.length; k++) {
+    const p = roi[k];
+    if (!mask[p]) continue;
+    const x = p % w, y = (p / w) | 0;
+    if (x < 1 || y < 1 || x >= w - 1 || y >= h - 1) continue;
+    const nb = mask[p - 1] + mask[p + 1] + mask[p - w] + mask[p + w] + mask[p - w - 1] + mask[p - w + 1] + mask[p + w - 1] + mask[p + w + 1];
+    if (nb >= 3) clean[p] = 1;
+  }
+  // größte Komponente (8er-Nachbarschaft, Lücken bis 2 px überbrücken)
+  const lab = new Int32Array(w * h);
+  let best = null, cur = 0;
+  for (let k = 0; k < roi.length; k++) {
+    const s = roi[k];
+    if (!clean[s] || lab[s]) continue;
+    cur++;
+    const stack = [s], px = [];
+    lab[s] = cur;
+    while (stack.length) {
+      const p = stack.pop(); px.push(p);
+      const x = p % w, y = (p / w) | 0;
+      for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+        const xx = x + dx, yy = y + dy;
+        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+        const q = yy * w + xx;
+        if (clean[q] && !lab[q]) { lab[q] = cur; stack.push(q); }
+      }
+    }
+    if (!best || px.length > best.length) best = px;
+  }
+  if (!best || best.length < minArea) return null;
+  let maxY = -1;
+  for (const p of best) { const y = (p / w) | 0; if (y > maxY) maxY = y; }
+  // Spitze: Mittelwert der untersten 3 Zeilen des Blobs
+  let sx = 0, sy = 0, n = 0, x0 = w, x1 = 0, y0 = h;
+  for (const p of best) {
+    const x = p % w, y = (p / w) | 0;
+    if (y >= maxY - 2) { sx += x; sy += y; n++; }
+    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y;
+  }
+  const tx = sx / n, ty = sy / n;
+  const [bx, by] = project(Hinv, tx, ty);
+  return { tip: [tx, ty], mm: [bx, by], field: fieldAt(bx, by), area: best.length, bbox: [x0, y0, x1, maxY], pixels: best };
+}
+
+if (typeof module !== 'undefined' && module.exports) module.exports = { SECTORS, RAD, fieldAt, calibrate, boardRoi, countDiff, findDart, project, invert3 };
+// ===== VISION-ENDE =====
+
+</script>
+<script>
+{
+const $ = (id) => document.getElementById(id);
+const vid = $('vid'), ov = $('ov'), octx = ov.getContext('2d');
+const proc = document.createElement('canvas'), pctx = proc.getContext('2d', { willReadFrequently: true });
+const MAXD = 960;
+let W = 0, H = 0, cal = null, roi = null;
+let ref = null, prev = null, state = 'idle', calmFrames = 0, lastChange = 0;
+let pending = null, turn = [], lastDet = null, lastMask = null;
+let speaking = false;
+const store = (() => { try { const s = JSON.parse(localStorage.getItem('dk2') || 'null'); return s && s.cases ? s : { cases: [] }; } catch { return { cases: [] }; } })();
+const save = () => { try { localStorage.setItem('dk2', JSON.stringify(store)); } catch (e) { log('Speicher voll – bitte Daten exportieren.'); } };
+
+const log = (t) => { const d = new Date().toLocaleTimeString('de-DE'); $('log').innerHTML = `<div>${d} ${t}</div>` + $('log').innerHTML; };
+const chip = (t, c = '') => { $('chip').textContent = t; $('chip').className = c; };
+
+const NAMES = { SB: 'Single Bull', DB: 'Bullseye', MISS: 'Daneben' };
+const speakName = (l) => NAMES[l] || (l[0] === 'T' ? 'Triple ' + l.slice(1) : l[0] === 'D' ? 'Doppel ' + l.slice(1) : l.slice(1));
+const showName = (l) => NAMES[l] || l;
+const scoreOf = (l) => l === 'MISS' ? 0 : l === 'SB' ? 25 : l === 'DB' ? 50 : Number(l.slice(1)) * { S: 1, D: 2, T: 3 }[l[0]];
+
+function say(t) {
+  if (!$('tSay').checked || !window.speechSynthesis) return;
+  const u = new SpeechSynthesisUtterance(t);
+  u.lang = 'de-DE'; u.rate = 1.05;
+  const v = speechSynthesis.getVoices().find((v) => v.lang && v.lang.startsWith('de'));
+  if (v) u.voice = v;
+  speaking = true;
+  u.onend = u.onerror = () => setTimeout(() => (speaking = false), 400);
+  speechSynthesis.cancel(); speechSynthesis.speak(u);
+}
+
+// ---------- Kamera ----------
+async function startCam() {
+  const s = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+  vid.srcObject = s; await vid.play();
+  const sc = MAXD / Math.max(vid.videoWidth, vid.videoHeight);
+  W = Math.round(vid.videoWidth * sc); H = Math.round(vid.videoHeight * sc);
+  proc.width = W; proc.height = H; ov.width = W; ov.height = H;
+}
+function grab() { pctx.drawImage(vid, 0, 0, W, H); return pctx.getImageData(0, 0, W, H); }
+
+function doCalibrate() {
+  chip('Kalibriere …', 'warn');
+  setTimeout(() => {
+    try {
+      const img = grab();
+      const c = calibrate(img);
+      if (c.score < 0.85) { chip(`Board unsicher (${Math.round(c.score * 100)} %)`, 'bad'); say('Board nicht sicher erkannt. Bitte Position prüfen.'); cal = c; }
+      else { chip(`Board erkannt (${Math.round(c.score * 100)} %)`, 'ok'); say('Board erkannt. Du kannst werfen.'); cal = c; }
+      roi = boardRoi(cal.Hinv, W, H, 185);
+      ref = img.data.slice(); prev = img.data.slice(); state = 'idle';
+      $('lastQ').textContent = 'Wirf den ersten Pfeil.';
+      log(`Kalibrierung ${Math.round(c.score * 100)} %`);
+      draw();
+    } catch (e) { chip('Board nicht gefunden', 'bad'); log('Kalibrierung: ' + e.message); say('Board nicht gefunden.'); }
+  }, 50);
+}
+
+// ---------- Erkennungs-Schleife ----------
+const MOVE_FRAC = 0.002, NOISE_FRAC = 0.0012, BIG_FRAC = 0.15;
+function tick() {
+  if (cal && vid.readyState >= 2) {
+    const img = grab(), cur = img.data;
+    const moving = countDiff(cur, prev, roi, 30) / roi.length;
+    prev = cur;
+    if (moving > MOVE_FRAC) { state = 'move'; calmFrames = 0; lastChange = performance.now(); }
+    else if (state === 'move' && ++calmFrames >= 3) { state = 'idle'; evaluate(cur); }
+    else if (state === 'idle' && performance.now() - lastChange > 8000) {
+      // langsame Lichtänderung nachführen, wenn sich nichts tut
+      if (countDiff(cur, ref, roi, 40) / roi.length < NOISE_FRAC) ref = cur.slice();
+      lastChange = performance.now();
+    }
+  }
+  setTimeout(tick, 120);
+}
+
+function evaluate(cur) {
+  const changed = countDiff(cur, ref, roi, 40) / roi.length;
+  if (changed < NOISE_FRAC) return;
+  if (changed > BIG_FRAC) {
+    if (turn.length) { finishTurn('Pfeile gezogen'); }
+    else log(`Große Änderung (${Math.round(changed * 100)} %) – neue Referenz`);
+    ref = cur.slice(); return;
+  }
+  const d = findDart(ref, cur, roi, cal.Hinv, W, H, { thr: 40, minArea: 40 });
+  if (!d) { ref = cur.slice(); return; }
+  lastDet = d; lastMask = d.pixels;
+  const crop = cropAround(d.tip[0], d.tip[1], d.bbox);
+  onDetected(d.field.label, { tip: d.tip.map((v) => +v.toFixed(1)), mm: d.mm.map((v) => +v.toFixed(1)), area: d.area, bbox: d.bbox, changed: +changed.toFixed(4), crop });
+  ref = cur.slice();
+  draw();
+}
+
+function cropAround(x, y, bb) {
+  const pad = 20, x0 = Math.max(0, Math.min(bb[0], x - 40) - pad), y0 = Math.max(0, Math.min(bb[1], y - 40) - pad);
+  const x1 = Math.min(W, Math.max(bb[2], x + 40) + pad), y1 = Math.min(H, Math.max(bb[3], y + 40) + pad);
+  const c = document.createElement('canvas'), s = Math.min(1, 200 / Math.max(x1 - x0, y1 - y0));
+  c.width = Math.round((x1 - x0) * s); c.height = Math.round((y1 - y0) * s);
+  c.getContext('2d').drawImage(proc, x0, y0, x1 - x0, y1 - y0, 0, 0, c.width, c.height);
+  return { x0, y0, s, jpg: c.toDataURL('image/jpeg', 0.7) };
+}
+
+// ---------- Wurf und Bestätigung ----------
+function onDetected(label, meta) {
+  if (pending) resolve(pending.pred, 'auto');        // vorherigen unbestätigten Wurf übernehmen
+  if (turn.length >= 3) finishTurn(null);
+  pending = { t: Date.now(), pred: label, meta };
+  turn.push({ label, st: '' });
+  $('lastF').textContent = showName(label);
+  $('lastQ').textContent = 'Richtig? Sag „richtig“ oder das echte Feld.';
+  say(speakName(label));
+  renderTurn();
+}
+
+function resolve(truth, how) {
+  if (!pending) return;
+  const c = { t: pending.t, pred: pending.pred, truth, ok: truth === pending.pred, how, ...pending.meta, calScore: +cal.score.toFixed(3), H: cal.H.map((v) => +v.toPrecision(7)), W, Hh: H };
+  store.cases.push(c);
+  if (store.cases.length > 300) store.cases.shift();
+  save();
+  const t = turn[turn.length - 1];
+  if (t) { t.label = truth; t.st = c.ok ? 'c' : 'w'; }
+  if (how !== 'auto') {
+    $('lastF').textContent = showName(truth);
+    $('lastQ').textContent = c.ok ? 'Bestätigt.' : `Korrigiert (erkannt war ${showName(c.pred)}).`;
+    if (!c.ok) say('Korrigiert auf ' + speakName(truth));
+  }
+  pending = null;
+  renderTurn(); renderStats();
+  if (turn.length === 3 && how !== 'auto') { const sum = turn.reduce((a, x) => a + scoreOf(x.label), 0); setTimeout(() => say('Aufnahme ' + sum), 900); }
+}
+
+function finishTurn(msg) {
+  if (pending) resolve(pending.pred, 'auto');
+  turn = []; renderTurn();
+  if (msg) { log(msg); $('lastQ').textContent = 'Nächste Aufnahme – wirf!'; }
+}
+
+function manualMissing(truth) {   // Pfeil nicht erkannt
+  store.cases.push({ t: Date.now(), pred: null, truth, ok: false, how: 'fehlt', calScore: cal ? +cal.score.toFixed(3) : null });
+  save(); turn.push({ label: truth, st: 'w' }); renderTurn(); renderStats();
+  if (cal && vid.readyState >= 2) ref = grab().data.slice();
+}
+
+function renderTurn() {
+  const d = $('turn').children;
+  for (let i = 0; i < 3; i++) { const t = turn[i]; d[i].textContent = t ? showName(t.label) : '–'; d[i].className = t ? t.st : ''; }
+}
+function renderStats() {
+  const cs = store.cases, conf = cs.filter((c) => c.how !== 'auto');
+  const ok = conf.filter((c) => c.ok).length;
+  const miss = cs.filter((c) => c.how === 'fehlt').length;
+  $('stats').innerHTML = `Geprüft: <b>${conf.length}</b> · richtig: <b>${ok}</b> (${conf.length ? Math.round((ok / conf.length) * 100) : 0} %) · nicht erkannt: <b>${miss}</b> · gespeichert: ${cs.length}`;
+}
+
+// ---------- Overlay ----------
+function draw() {
+  octx.clearRect(0, 0, W, H);
+  if (!cal) return;
+  if ($('tGrid').checked) {
+    octx.strokeStyle = '#00ffffaa'; octx.lineWidth = 1.2;
+    for (const r of Object.values(RAD)) {
+      octx.beginPath();
+      for (let a = 0; a <= 360; a += 4) { const t = (a * Math.PI) / 180, p = project(cal.H, r * Math.sin(t), r * Math.cos(t)); a ? octx.lineTo(...p) : octx.moveTo(...p); }
+      octx.stroke();
+    }
+    for (let i = 0; i < 20; i++) {
+      const t = ((i * 18 + 9) * Math.PI) / 180, a = project(cal.H, RAD.bull * Math.sin(t), RAD.bull * Math.cos(t)), b = project(cal.H, RAD.do * Math.sin(t), RAD.do * Math.cos(t));
+      octx.beginPath(); octx.moveTo(...a); octx.lineTo(...b); octx.stroke();
+    }
+    octx.fillStyle = '#ffd24a'; octx.font = 'bold 15px system-ui'; octx.textAlign = 'center';
+    SECTORS.forEach((s, i) => { const t = (i * 18 * Math.PI) / 180, p = project(cal.H, 190 * Math.sin(t), 190 * Math.cos(t)); octx.fillText(s, p[0], p[1] + 5); });
+  }
+  if ($('tMask').checked && lastMask) { octx.fillStyle = '#ff00ff88'; for (const p of lastMask) octx.fillRect(p % W, (p / W) | 0, 1, 1); }
+  if (lastDet) { octx.strokeStyle = '#ff2bd6'; octx.lineWidth = 3; octx.beginPath(); octx.arc(lastDet.tip[0], lastDet.tip[1], 7, 0, 7); octx.stroke(); }
+}
+
+// ---------- Feldauswahl ----------
+let mult = 1;
+$('nums').innerHTML = Array.from({ length: 20 }, (_, i) => `<button data-n="${i + 1}">${i + 1}</button>`).join('');
+$('mults').onclick = (e) => { const m = e.target.dataset.m; if (!m) return; mult = +m; for (const b of $('mults').children) b.classList.toggle('on', b.dataset.m === m); };
+let pickCb = null;
+function openPick(cb) { pickCb = cb; mult = 1; for (const b of $('mults').children) b.classList.toggle('on', b.dataset.m === '1'); $('pick').style.display = 'flex'; }
+function closePick(f) { $('pick').style.display = 'none'; if (f && pickCb) pickCb(f); pickCb = null; }
+$('pick').onclick = (e) => {
+  const n = e.target.dataset.n, f = e.target.dataset.f;
+  if (n) closePick(['', 'S', 'D', 'T'][mult] + n);
+  else if (f) closePick(f);
+};
+$('pickX').onclick = () => closePick(null);
+
+$('yes').onclick = () => pending && resolve(pending.pred, 'taste');
+$('no').onclick = () => pending && openPick((f) => resolve(f, 'taste'));
+$('bCal').onclick = doCalibrate;
+$('bPull').onclick = () => { finishTurn('Pfeile gezogen (Taste)'); if (cal) ref = grab().data.slice(); };
+$('bMiss').onclick = () => openPick((f) => manualMissing(f));
+for (const id of ['tGrid', 'tMask']) $(id).onchange = draw;
+const json = () => JSON.stringify({ app: 'darts-k2', exported: new Date().toISOString(), ua: navigator.userAgent, cases: store.cases });
+$('bExp').onclick = () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([json()], { type: 'application/json' })); a.download = `darts-k2-${new Date().toLocaleDateString('sv-SE')}.json`; a.click(); };
+$('bCopy').onclick = async () => { try { await navigator.clipboard.writeText(json()); log('In die Zwischenablage kopiert.'); } catch { log('Kopieren nicht möglich.'); } };
+let clrArmed = false;
+$('bClr').onclick = () => { if (!clrArmed) { clrArmed = true; $('bClr').textContent = 'Wirklich löschen?'; setTimeout(() => { clrArmed = false; $('bClr').textContent = 'Daten löschen'; }, 3000); return; } store.cases = []; save(); renderStats(); clrArmed = false; $('bClr').textContent = 'Daten löschen'; };
+
+// ---------- Spracherkennung ----------
+const NUM = { eins: 1, ein: 1, eine: 1, zwei: 2, drei: 3, vier: 4, 'fünf': 5, sechs: 6, sieben: 7, acht: 8, neun: 9, zehn: 10, elf: 11, 'zwölf': 12, dreizehn: 13, vierzehn: 14, 'fünfzehn': 15, sechzehn: 16, siebzehn: 17, achtzehn: 18, neunzehn: 19, zwanzig: 20 };
+function parseField(t) {
+  t = t.toLowerCase();
+  if (/bull ?s ?eye|bullseye|doppel ?bull|double ?bull|doppelbull/.test(t)) return 'DB';
+  if (/bull|bulle/.test(t)) return 'SB';
+  if (/daneben|vorbei|miss\b|kein treffer/.test(t)) return 'MISS';
+  let n = null;
+  const m = t.match(/\b(\d{1,2})\b/);
+  if (m && +m[1] >= 1 && +m[1] <= 20) n = +m[1];
+  if (!n) for (const w of t.split(/\s+/)) if (NUM[w]) n = NUM[w];
+  if (!n) return null;
+  const k = /tripl|trippel|dreifach|treble|trible/.test(t) ? 'T' : /doppel|double|dopple|dabel|doppelt/.test(t) ? 'D' : 'S';
+  return k + n;
+}
+function onSpeech(t) {
+  log('🎤 ' + t);
+  const tl = t.toLowerCase();
+  if (/kalibrier/.test(tl)) return doCalibrate();
+  if (/gezogen|weiter|nächste/.test(tl) && !pending) return $('bPull').onclick();
+  const f = parseField(tl);
+  if (pending) {
+    if (f) return resolve(f, 'sprache');
+    if (/falsch|nein|stimmt nicht|nicht richtig/.test(tl)) { say('Welches Feld?'); return openPick((x) => resolve(x, 'taste')); }
+    if (/richtig|stimmt|korrekt|\bja\b|passt|genau|jawohl|okay|ok\b/.test(tl)) return resolve(pending.pred, 'sprache');
+  } else if (f && /fehlt|vergessen|nicht erkannt/.test(tl)) return manualMissing(f);
+}
+let rec = null;
+function startMic() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) { log('Spracherkennung wird hier nicht unterstützt – nutze die Tasten.'); $('tMic').checked = false; return; }
+  rec = new SR(); rec.lang = 'de-DE'; rec.continuous = true; rec.interimResults = false;
+  rec.onresult = (e) => { for (let i = e.resultIndex; i < e.results.length; i++) if (e.results[i].isFinal && !speaking) onSpeech(e.results[i][0].transcript.trim()); };
+  rec.onerror = (e) => { if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { log('Mikrofon nicht erlaubt – nutze die Tasten.'); $('tMic').checked = false; } };
+  rec.onend = () => { if ($('tMic').checked) setTimeout(() => { try { rec.start(); } catch {} }, 300); };
+  try { rec.start(); } catch {}
+}
+$('tMic').onchange = () => { if ($('tMic').checked) startMic(); else if (rec) rec.stop(); };
+
+// ---------- Start ----------
+$('go').onclick = async () => {
+  try {
+    if (window.speechSynthesis) { speechSynthesis.getVoices(); const u = new SpeechSynthesisUtterance(''); speechSynthesis.speak(u); }
+    await startCam();
+    try { await navigator.wakeLock?.request('screen'); } catch {}
+    $('start').style.display = 'none';
+    renderStats();
+    if ($('tMic').checked) startMic();
+    setTimeout(doCalibrate, 1200);
+    tick();
+  } catch (e) {
+    $('startErr').textContent = 'Kamera nicht verfügbar: ' + e.message + '. Die Seite muss in Chrome über https oder als lokale Datei geöffnet sein.';
+  }
+};
+renderStats();
+}
+</script>
+</body>
+</html>
